@@ -14,10 +14,10 @@ private const val SEGMENT = 0x18538067L
 private const val MAX_ELEMENTS = 256
 private const val MAX_ELEMENT_BYTES = 1L shl 42
 
-private class Unreadable : Exception()
+private class EndUnreadable : Exception()
 
-private class Element(val id: Long, val start: Long, val size: Long?) {
-    val end: Long get() = start + (size ?: throw Unreadable())
+private class EndElement(val id: Long, val start: Long, val size: Long?) {
+    val end: Long get() = start + (size ?: throw EndUnreadable())
 }
 
 private fun ByteArray.unsigned(from: Int, count: Int): Long =
@@ -26,28 +26,28 @@ private fun ByteArray.unsigned(from: Int, count: Int): Long =
 private fun ByteArray.text(from: Int, count: Int): String = decodeToString(from, from + count).substringBefore('\u0000')
 
 private fun vintLength(bytes: ByteArray, at: Int, limit: Int): Int {
-    if (at >= bytes.size) throw Unreadable()
+    if (at >= bytes.size) throw EndUnreadable()
     val length = (bytes[at].toInt() and 0xff).countLeadingZeroBits() - 23
-    if (length !in 1..limit || at + length > bytes.size) throw Unreadable()
+    if (length !in 1..limit || at + length > bytes.size) throw EndUnreadable()
     return length
 }
 
-private fun element(bytes: ByteArray, from: Int, base: Long): Element {
+private fun endElement(bytes: ByteArray, from: Int, base: Long): EndElement {
     val idLength = vintLength(bytes, from, 4)
     val sizeAt = from + idLength
     val sizeLength = vintLength(bytes, sizeAt, 8)
-    if (sizeAt + sizeLength > bytes.size) throw Unreadable()
+    if (sizeAt + sizeLength > bytes.size) throw EndUnreadable()
     val mask = (1L shl (7 * sizeLength)) - 1
     val size = bytes.unsigned(sizeAt, sizeLength) and mask
-    return Element(bytes.unsigned(from, idLength), base + sizeAt + sizeLength, size.takeIf { it != mask })
+    return EndElement(bytes.unsigned(from, idLength), base + sizeAt + sizeLength, size.takeIf { it != mask })
 }
 
-private suspend fun elementAt(ranges: ByteRanges, offset: Long): Element = element(ranges.read(offset, 16), 0, offset)
+private suspend fun endElementAt(ranges: ByteRanges, offset: Long): EndElement = endElement(ranges.read(offset, 16), 0, offset)
 
 private suspend fun matroskaFileEnd(ranges: ByteRanges): Long? {
-    val header = elementAt(ranges, 0)
+    val header = endElementAt(ranges, 0)
     if (header.id != EBML_HEADER) return null
-    val segment = elementAt(ranges, header.end)
+    val segment = endElementAt(ranges, header.end)
     if (segment.id != SEGMENT) return null
     val size = segment.size ?: return null
     if (size <= 0 || size > MAX_ELEMENT_BYTES) return null

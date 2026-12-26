@@ -855,13 +855,16 @@ internal class DownloadEngine(
                 sink.close()
                 record = update(record.id) { it.copy(bytesDone = done) }
             }
-            val expected = record.bytesTotal ?: declaredFileEnd { offset, count -> files.readRange(record.fileName, offset, count) }
-            val framed = response.headers[HttpHeaders.TransferEncoding]?.split(',')?.any { it.trim().equals("chunked", true) } == true ||
-                response.version.major >= 2
-            when {
-                expected == null && !framed -> stopDamaged(record)
-                expected != null && done < expected -> throw TransferFailed(status)
-                expected != null && done > expected -> stopDamaged(record)
+            val total = record.bytesTotal
+            if (total != null) {
+                if (done < total) throw TransferFailed(status)
+                if (done > total) stopDamaged(record)
+            } else {
+                val declared = declaredFileEnd { offset, count -> files.readRange(record.fileName, offset, count) }
+                val framed = response.headers[HttpHeaders.TransferEncoding]?.split(',')?.any { it.trim().equals("chunked", true) } == true ||
+                    response.version.major >= 2
+                if (declared == null && !framed) stopDamaged(record)
+                if (declared != null && done != declared) stopDamaged(record)
             }
             record = finish(record.id)
         }
@@ -869,9 +872,8 @@ internal class DownloadEngine(
     }
 
     private fun stopDamaged(record: DownloadRecord): Nothing {
-        update(record.id, erased = { files.delete(record.fileName) }) {
-            it.copy(bytesTotal = null, etag = null, lastModified = null)
-        }
+        files.delete(record.fileName)
+        update(record.id) { it.copy(bytesTotal = null, etag = null, lastModified = null) }
         throw DownloadUnavailable(SOURCE_STOPPED)
     }
 

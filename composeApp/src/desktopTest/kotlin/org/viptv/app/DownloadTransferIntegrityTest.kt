@@ -4,6 +4,8 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.*
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
+import io.ktor.http.Headers
+import io.ktor.http.HeadersBuilder
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
@@ -73,6 +75,12 @@ class DownloadTransferIntegrityTest {
         assertNull(engine.record(record.id)?.bytesTotal)
     }
 
+    private fun headers(vararg pairs: Pair<String, String>): Headers {
+        val builder = HeadersBuilder()
+        pairs.forEach { (name, value) -> builder.append(name, value) }
+        return builder.build()
+    }
+
     @Test fun aWrongRangeIsNotAppended() = runBlocking<Unit> {
         val files = MemoryDownloadFiles()
         val record = seed(files, prefix, total = payload.size.toLong())
@@ -80,7 +88,7 @@ class DownloadTransferIntegrityTest {
             val range = request.headers[HttpHeaders.Range]
             if (range != null) {
                 respond(ByteReadChannel(payload.copyOfRange(50_000, payload.size)), HttpStatusCode.PartialContent,
-                    headersOf(HttpHeaders.ContentRange, "bytes 50000-${payload.size - 1}/${payload.size}"))
+                    headers(HttpHeaders.ContentRange to "bytes 50000-${payload.size - 1}/${payload.size}"))
             } else respond(ByteReadChannel(payload), HttpStatusCode.OK, headersOf(HttpHeaders.ContentLength, "${payload.size}"))
         }
         val item = finished(engine, record.id)
@@ -95,7 +103,7 @@ class DownloadTransferIntegrityTest {
         val engine = engine(files) { request ->
             val start = request.headers[HttpHeaders.Range]!!.removePrefix("bytes=").substringBefore('-').toInt()
             respond(ByteReadChannel(bigger.copyOfRange(start, bigger.size)), HttpStatusCode.PartialContent,
-                headersOf(HttpHeaders.ContentRange, "bytes $start-${bigger.size - 1}/${bigger.size}", HttpHeaders.ETag to "v1"))
+                headers(HttpHeaders.ContentRange to "bytes $start-${bigger.size - 1}/${bigger.size}", HttpHeaders.ETag to "v1"))
         }
         val item = finished(engine, record.id)
         assertRefused(engine, files, record, item)
@@ -109,9 +117,9 @@ class DownloadTransferIntegrityTest {
                 else seed(files, prefix, total = payload.size.toLong(), lastModified = "Sun, 31 Dec 2029 00:00:00 GMT")
             val engine = engine(files) { request ->
                 val start = request.headers[HttpHeaders.Range]!!.removePrefix("bytes=").substringBefore('-').toInt()
-                val headers = if (case == "etag") headersOf(HttpHeaders.ContentRange, "bytes $start-${other.size - 1}/${other.size}", HttpHeaders.ETag to "v2")
-                    else headersOf(HttpHeaders.ContentRange, "bytes $start-${other.size - 1}/${other.size}", HttpHeaders.LastModified to modified)
-                respond(ByteReadChannel(other.copyOfRange(start, other.size)), HttpStatusCode.PartialContent, headers)
+                val answerHeaders = if (case == "etag") headers(HttpHeaders.ContentRange to "bytes $start-${other.size - 1}/${other.size}", HttpHeaders.ETag to "v2")
+                    else headers(HttpHeaders.ContentRange to "bytes $start-${other.size - 1}/${other.size}", HttpHeaders.LastModified to modified)
+                respond(ByteReadChannel(other.copyOfRange(start, other.size)), HttpStatusCode.PartialContent, answerHeaders)
             }
             val item = finished(engine, record.id)
             assertRefused(engine, files, record, item)
@@ -156,7 +164,7 @@ class DownloadTransferIntegrityTest {
         val engine = engine(files) { request ->
             assertEquals("bytes=100000-", request.headers[HttpHeaders.Range])
             respond(ByteReadChannel(payload.copyOfRange(100_000, payload.size)), HttpStatusCode.OK,
-                headersOf(HttpHeaders.ContentLength, "${payload.size - 100_000}", HttpHeaders.ETag to "v1"))
+                headers(HttpHeaders.ContentLength to "${payload.size - 100_000}", HttpHeaders.ETag to "v1"))
         }
         val item = finished(engine, record.id)
         assertRefused(engine, files, record, item)
@@ -167,7 +175,7 @@ class DownloadTransferIntegrityTest {
         val record = seed(files, prefix, total = payload.size.toLong(), etag = "v1")
         val engine = engine(files) { request ->
             if (request.headers[HttpHeaders.Range] != null)
-                respond(ByteReadChannel(payload), HttpStatusCode.OK, headersOf(HttpHeaders.ContentLength, "${payload.size}", HttpHeaders.ETag to "v1"))
+                respond(ByteReadChannel(payload), HttpStatusCode.OK, headers(HttpHeaders.ContentLength to "${payload.size}", HttpHeaders.ETag to "v1"))
             else respond(ByteReadChannel(payload), HttpStatusCode.OK, headersOf(HttpHeaders.ContentLength, "${payload.size}"))
         }
         val item = finished(engine, record.id)
