@@ -55,6 +55,8 @@ internal data class DownloadRecord(
     val unfit: List<SourceCandidate> = emptyList(),
     val rejected: List<SourceCandidate> = emptyList(),
     val verdict: DownloadVerdict? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
 ) {
     val fileName: String get() = downloadFileName(replaces ?: id, revision)
 

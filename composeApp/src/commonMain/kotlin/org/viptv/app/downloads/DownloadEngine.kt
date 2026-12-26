@@ -46,6 +46,11 @@ internal interface DownloadFiles {
     fun freeBytes(): Long
     fun readBook(): String?
     fun writeBook(text: String)
+    fun readRange(name: String, offset: Long, count: Int): ByteArray {
+        val bytes = read(name) ?: return ByteArray(0)
+        val from = offset.coerceIn(0L, bytes.size.toLong()).toInt()
+        return bytes.copyOfRange(from, minOf(from + count, bytes.size))
+    }
 }
 
 internal interface DownloadSink {
@@ -89,6 +94,18 @@ private class ExpiredUrl : Exception()
 private class OutOfSpace : Exception()
 private class TransferFailed(val status: Int) : Exception("The download server answered $status.")
 private class NetworkLost : Exception()
+
+private const val SOURCE_STOPPED = "The source stopped working."
+private val CONTENT_RANGE = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
+private class ContentRange(val start: Long, val end: Long, val total: Long?)
+
+private fun String?.contentRange(): ContentRange? {
+    val match = this?.let(CONTENT_RANGE::find) ?: return null
+    val start = match.groupValues[1].toLongOrNull() ?: return null
+    val end = match.groupValues[2].toLongOrNull() ?: return null
+    return ContentRange(start, end, match.groupValues[3].toLongOrNull())
+}
 
 private class RunningTransfer(val id: String, val job: Job, var startsOver: Boolean = false)
 
@@ -376,7 +393,8 @@ internal class DownloadEngine(
             }
             record.copy(revision = maxOf(record.revision, kept?.revision ?: 0) + 1, previous = kept, source = source, pinned = true,
                 release = source, url = null, headers = emptyMap(), mimeType = null, state = DownloadState.Queued, bytesDone = 0,
-                bytesTotal = null, failure = null, retryAtMillis = null, smartRetries = 0, subtitles = emptyList(), tracks = emptyList(), subtitlesFetched = false,
+                bytesTotal = null, etag = null, lastModified = null, failure = null, retryAtMillis = null, smartRetries = 0,
+                subtitles = emptyList(), tracks = emptyList(), subtitlesFetched = false,
                 subtitlesUnanswered = false, probeVersion = 0, subtitlesListed = false)
         } ?: return false
         wake.trySend(Unit)
@@ -738,6 +756,7 @@ internal class DownloadEngine(
         return update(record.id, erased = { if (!keepBytes) files.delete(record.fileName) }) {
             it.copy(state = DownloadState.Downloading, source = resolution.source, url = resolution.url, headers = resolution.headers,
                 mimeType = resolution.mimeType, bytesTotal = total, bytesDone = if (keepBytes) it.bytesDone else 0,
+                etag = it.etag.takeIf { keepBytes }, lastModified = it.lastModified.takeIf { keepBytes },
                 unfit = (it.unfit + resolution.unfit).distinct())
         }
     }
@@ -775,21 +794,44 @@ internal class DownloadEngine(
                 status == 416 -> {
                     val total = record.bytesTotal
                     if (total != null && record.bytesDone >= total) { record = finish(record.id); return@execute }
-                    update(record.id, erased = { files.delete(record.fileName) }) { it.copy(bytesDone = 0) }
+                    update(record.id, erased = { files.delete(record.fileName) }) {
+                        it.copy(bytesDone = 0, bytesTotal = null, etag = null, lastModified = null)
+                    }
                     throw TransferFailed(status)
                 }
                 status !in 200..299 -> throw TransferFailed(status)
             }
-            val resumable = status == 206 || response.headers[HttpHeaders.AcceptRanges].equals("bytes", ignoreCase = true)
+            val before = record
+            val sentRange = before.bytesDone > 0
+            val resumed = status == 206
+            val resumable = resumed || response.headers[HttpHeaders.AcceptRanges].equals("bytes", ignoreCase = true)
             synchronized(lock) { running?.takeIf { it.id == record.id }?.startsOver = !resumable }
-            val resumed = status == 206 && record.bytesDone > 0
-            val total = if (status == 206) response.headers[HttpHeaders.ContentRange]?.substringAfter('/')?.toLongOrNull()
-                else response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-            var done = if (resumed) record.bytesDone else 0L
+            val etag = response.headers[HttpHeaders.ETag]
+            val lastModified = response.headers[HttpHeaders.LastModified]
+            var done = if (resumed && sentRange) before.bytesDone else 0L
+            val responseTotal: Long?
+            if (resumed) {
+                val range = response.headers[HttpHeaders.ContentRange].contentRange() ?: stopDamaged(before)
+                val expectedStart = if (sentRange) before.bytesDone else 0L
+                if (range.start != expectedStart || range.end < range.start) stopDamaged(before)
+                val total = range.total ?: (range.end + 1).takeIf { sentRange }
+                if (total != null && before.bytesTotal != null && total != before.bytesTotal) stopDamaged(before)
+                if (sentRange && (changed(before.etag, etag) || changed(before.lastModified, lastModified))) stopDamaged(before)
+                responseTotal = total ?: before.bytesTotal
+            } else {
+                val total = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                val sameEntity = !changed(before.etag, etag) && !changed(before.lastModified, lastModified)
+                if (sentRange && before.bytesTotal != null && total != null && total != before.bytesTotal && sameEntity) stopDamaged(before)
+                responseTotal = total ?: before.bytesTotal
+            }
             val channel = response.bodyAsChannel()
-            val sink = files.open(record.fileName, append = resumed)
+            val sink = files.open(record.fileName, append = resumed && sentRange)
             try {
-                record = update(record.id) { it.copy(bytesDone = done, bytesTotal = total ?: it.bytesTotal) }
+                record = update(record.id) {
+                    it.copy(bytesDone = done, bytesTotal = responseTotal,
+                        etag = etag ?: it.etag.takeIf { resumed && sentRange },
+                        lastModified = lastModified ?: it.lastModified.takeIf { resumed && sentRange })
+                }
                 val buffer = ByteArray(64 * 1024)
                 var checked = done
                 var reported = done
@@ -813,12 +855,27 @@ internal class DownloadEngine(
                 sink.close()
                 record = update(record.id) { it.copy(bytesDone = done) }
             }
-            val expected = record.bytesTotal
-            if (expected != null && done < expected) throw TransferFailed(status)
+            val expected = record.bytesTotal ?: declaredFileEnd { offset, count -> files.readRange(record.fileName, offset, count) }
+            val framed = response.headers[HttpHeaders.TransferEncoding]?.split(',')?.any { it.trim().equals("chunked", true) } == true ||
+                response.version.major >= 2
+            when {
+                expected == null && !framed -> stopDamaged(record)
+                expected != null && done < expected -> throw TransferFailed(status)
+                expected != null && done > expected -> stopDamaged(record)
+            }
             record = finish(record.id)
         }
         return record
     }
+
+    private fun stopDamaged(record: DownloadRecord): Nothing {
+        update(record.id, erased = { files.delete(record.fileName) }) {
+            it.copy(bytesTotal = null, etag = null, lastModified = null)
+        }
+        throw DownloadUnavailable(SOURCE_STOPPED)
+    }
+
+    private fun changed(before: String?, after: String?): Boolean = before != null && after != null && before != after
 
     private fun finish(id: String): DownloadRecord {
         val record = update(id) { it }
@@ -834,7 +891,7 @@ internal class DownloadEngine(
         val last = record.pinned || rejected.size >= DOWNLOAD_SOURCE_LIMIT
         update(record.id, erased = { files.delete(record.fileName) }) {
             it.copy(state = if (last) it.state else DownloadState.Queued, source = if (last) it.source else null, rejected = rejected,
-                url = null, headers = emptyMap(), mimeType = null, bytesDone = 0, bytesTotal = null)
+                url = null, headers = emptyMap(), mimeType = null, bytesDone = 0, bytesTotal = null, etag = null, lastModified = null)
         }
         if (last) fail(record.id, reason) else wake.trySend(Unit)
     }
