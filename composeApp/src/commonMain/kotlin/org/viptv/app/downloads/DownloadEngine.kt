@@ -810,6 +810,7 @@ internal class DownloadEngine(
             val lastModified = response.headers[HttpHeaders.LastModified]
             var done = if (resumed && sentRange) before.bytesDone else 0L
             val responseTotal: Long?
+            val strictTotal: Boolean
             if (resumed) {
                 val range = response.headers[HttpHeaders.ContentRange].contentRange() ?: stopDamaged(before)
                 val expectedStart = if (sentRange) before.bytesDone else 0L
@@ -817,11 +818,13 @@ internal class DownloadEngine(
                 val total = range.total ?: (range.end + 1).takeIf { sentRange }
                 if (total != null && before.bytesTotal != null && total != before.bytesTotal) stopDamaged(before)
                 if (sentRange && (changed(before.etag, etag) || changed(before.lastModified, lastModified))) stopDamaged(before)
+                strictTotal = total != null
                 responseTotal = total ?: before.bytesTotal
             } else {
                 val total = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
                 val sameEntity = !changed(before.etag, etag) && !changed(before.lastModified, lastModified)
                 if (sentRange && before.bytesTotal != null && total != null && total != before.bytesTotal && sameEntity) stopDamaged(before)
+                strictTotal = total != null
                 responseTotal = total ?: before.bytesTotal
             }
             val channel = response.bodyAsChannel()
@@ -858,7 +861,7 @@ internal class DownloadEngine(
             val total = record.bytesTotal
             if (total != null) {
                 if (done < total) throw TransferFailed(status)
-                if (done > total) stopDamaged(record)
+                if (done > total && strictTotal) stopDamaged(record)
             } else {
                 val declared = declaredFileEnd { offset, count -> files.readRange(record.fileName, offset, count) }
                 val framed = response.headers[HttpHeaders.TransferEncoding]?.split(',')?.any { it.trim().equals("chunked", true) } == true ||
