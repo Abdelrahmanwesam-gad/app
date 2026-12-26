@@ -68,7 +68,7 @@ class ManualSourceDiscoveryTest {
         }
         val remote = RemoteConnection("https://watch.example", store, client, browserMode = true)
         remote.preferredSourceDiscoverySupported = true
-        val controller = ApplicationController(backgroundScope, store)
+        val controller = ApplicationController(backgroundScope, store).also { it.capability = { DeviceCapability() } }
         controller.connection = remote
         controller.sourceMemory.remember("profile", movie, SourceCandidate("old", "addon:saved", "Saved", audio_languages = listOf("en")))
         controller.mutable.value = ApplicationState(screen = Screen.Details, selectedProfile = "profile",
@@ -118,7 +118,7 @@ class ManualSourceDiscoveryTest {
             configureTransport()
         }
         val remote = RemoteConnection("https://watch.example", store, client, browserMode = true)
-        val controller = ApplicationController(backgroundScope, store)
+        val controller = ApplicationController(backgroundScope, store).also { it.capability = { DeviceCapability() } }
         controller.connection = remote
         controller.mutable.value = ApplicationState(screen = Screen.Details, selectedProfile = "profile",
             detail = DetailSnapshot(movie, episodes = emptyList()), preferences = PreferencesSnapshot())
